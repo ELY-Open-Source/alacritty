@@ -300,6 +300,41 @@ fn add_windows_env_key_value_to_block(block: &mut Vec<u16>, key: &OsStr, value: 
     block.push(0);
 }
 
+/// A session Windows handed over: `server`, `reference` and `signal` as packed by `conpty.dll`,
+/// `client` the program; gives back the input and output ends for the handing side.
+pub fn handoff(
+    server: HANDLE,
+    reference: HANDLE,
+    signal: HANDLE,
+    client: HANDLE,
+) -> Result<(Pty, HANDLE, HANDLE)> {
+    type PackFn = unsafe extern "system" fn(HANDLE, HANDLE, HANDLE, *mut HPCON) -> HRESULT;
+    let api = ConptyApi::load_conpty()
+        .ok_or_else(|| Error::other("conpty.dll is not loaded; a handoff needs it"))?;
+    let pack = unsafe {
+        let hmodule = LoadLibraryW(w!("conpty.dll"));
+        let pack = GetProcAddress(hmodule, s!("ConptyPackPseudoConsole"))
+            .ok_or_else(|| Error::other("conpty.dll has no ConptyPackPseudoConsole"))?;
+        mem::transmute::<unsafe extern "system" fn() -> isize, PackFn>(pack)
+    };
+    let mut pty_handle: HPCON = 0;
+    let result = unsafe { pack(server, reference, signal, &mut pty_handle) };
+    if result != S_OK {
+        return Err(Error::other(format!("ConptyPackPseudoConsole failed: {result:#x}")));
+    }
+    let conpty = Conpty { handle: pty_handle, api };
+    let (conout, conout_pty_handle) = miow::pipe::anonymous(0)?;
+    let (conin_pty_handle, conin) = miow::pipe::anonymous(0)?;
+    let child_watcher = ChildExitWatcher::new(client)?;
+    let conin = UnblockedWriter::new(conin, PIPE_CAPACITY);
+    let conout = UnblockedReader::new(conout, PIPE_CAPACITY);
+    Ok((
+        Pty::new(conpty, conout, conin, child_watcher),
+        conin_pty_handle.into_raw_handle() as HANDLE,
+        conout_pty_handle.into_raw_handle() as HANDLE,
+    ))
+}
+
 impl OnResize for Conpty {
     fn on_resize(&mut self, window_size: WindowSize) {
         let result = unsafe { (self.api.resize)(self.handle, window_size.into()) };

@@ -37,6 +37,8 @@ pub fn new(config: &Options, window_size: WindowSize, _window_id: u64) -> Result
     conpty::new(config, window_size)
 }
 
+pub use conpty::handoff;
+
 impl Pty {
     fn new(
         backend: impl Into<Backend>,
