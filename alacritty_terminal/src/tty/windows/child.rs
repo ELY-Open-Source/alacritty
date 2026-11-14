@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::io::Error;
 use std::num::NonZeroU32;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::ptr;
@@ -10,10 +11,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use polling::os::iocp::{CompletionPacket, PollerIocpExt};
 use polling::{Event, Poller};
 
-use windows_sys::Win32::Foundation::{BOOLEAN, FALSE, HANDLE};
+use windows_sys::Win32::Foundation::{BOOLEAN, FALSE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessId, INFINITE, RegisterWaitForSingleObject, UnregisterWait,
-    WT_EXECUTEINWAITTHREAD, WT_EXECUTEONLYONCE,
+    UnregisterWaitEx, WT_EXECUTEINWAITTHREAD, WT_EXECUTEONLYONCE,
 };
 
 use crate::tty::ChildEvent;
@@ -55,10 +56,21 @@ pub struct ChildExitWatcher {
     interest: Arc<Mutex<Option<Interest>>>,
     child_handle: AtomicPtr<c_void>,
     pid: Option<NonZeroU32>,
+    /// A handle the watcher closes once its wait is gone.
+    owned: Option<OwnedHandle>,
 }
 
 impl ChildExitWatcher {
     pub fn new(child_handle: HANDLE) -> Result<ChildExitWatcher, Error> {
+        Self::watch(child_handle, None)
+    }
+
+    /// Watches `handle`, closing it when the watcher drops.
+    pub fn owning(handle: OwnedHandle) -> Result<ChildExitWatcher, Error> {
+        Self::watch(handle.as_raw_handle() as HANDLE, Some(handle))
+    }
+
+    fn watch(child_handle: HANDLE, owned: Option<OwnedHandle>) -> Result<ChildExitWatcher, Error> {
         let (event_tx, event_rx) = mpsc::channel();
 
         let mut wait_handle: HANDLE = ptr::null_mut();
@@ -90,6 +102,7 @@ impl ChildExitWatcher {
                 pid,
                 child_handle: AtomicPtr::from(child_handle),
                 wait_handle: AtomicPtr::from(wait_handle),
+                owned,
             })
         }
     }
@@ -126,8 +139,14 @@ impl ChildExitWatcher {
 
 impl Drop for ChildExitWatcher {
     fn drop(&mut self) {
+        let wait = self.wait_handle.load(Ordering::Relaxed) as HANDLE;
         unsafe {
-            UnregisterWait(self.wait_handle.load(Ordering::Relaxed) as HANDLE);
+            if self.owned.is_some() {
+                // The callback reads the handle, so it must finish before the handle closes.
+                UnregisterWaitEx(wait, INVALID_HANDLE_VALUE);
+            } else {
+                UnregisterWait(wait);
+            }
         }
     }
 }

@@ -3,10 +3,12 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{Error, Result};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::IntoRawHandle;
+use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::{mem, ptr};
 
-use windows_sys::Win32::Foundation::{HANDLE, S_OK};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, S_OK,
+};
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
 };
@@ -15,7 +17,7 @@ use windows_sys::core::{HRESULT, PWSTR};
 use windows_sys::{s, w};
 
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
     InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
     STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
 };
@@ -300,32 +302,60 @@ fn add_windows_env_key_value_to_block(block: &mut Vec<u16>, key: &OsStr, value: 
     block.push(0);
 }
 
-/// A session Windows handed over: `server`, `reference` and `signal` as packed by `conpty.dll`,
-/// `client` the program; gives back the input and output ends for the handing side.
-pub fn handoff(
-    server: HANDLE,
-    reference: HANDLE,
-    signal: HANDLE,
-    client: HANDLE,
-) -> Result<(Pty, HANDLE, HANDLE)> {
+/// A session Windows handed over: `server`, `reference` and `signal` as packed by `conpty.dll`.
+/// It lasts while any process stays attached, as the server does once the reference goes;
+/// gives back the input and output ends for the handing side.
+pub fn handoff(server: HANDLE, reference: HANDLE, signal: HANDLE) -> Result<(Pty, HANDLE, HANDLE)> {
     type PackFn = unsafe extern "system" fn(HANDLE, HANDLE, HANDLE, *mut HPCON) -> HRESULT;
+    type ReleaseFn = unsafe extern "system" fn(HPCON) -> HRESULT;
+    let close_all = |error: Error| {
+        unsafe {
+            for handle in [server, reference, signal] {
+                CloseHandle(handle);
+            }
+        }
+        error
+    };
     let api = ConptyApi::load_conpty()
-        .ok_or_else(|| Error::other("conpty.dll is not loaded; a handoff needs it"))?;
-    let pack = unsafe {
+        .ok_or_else(|| close_all(Error::other("conpty.dll is not loaded; a handoff needs it")))?;
+    let (pack, release) = unsafe {
         let hmodule = LoadLibraryW(w!("conpty.dll"));
         let pack = GetProcAddress(hmodule, s!("ConptyPackPseudoConsole"))
-            .ok_or_else(|| Error::other("conpty.dll has no ConptyPackPseudoConsole"))?;
-        mem::transmute::<unsafe extern "system" fn() -> isize, PackFn>(pack)
+            .ok_or_else(|| close_all(Error::other("conpty.dll has no ConptyPackPseudoConsole")))?;
+        let release =
+            GetProcAddress(hmodule, s!("ConptyReleasePseudoConsole")).ok_or_else(|| {
+                close_all(Error::other("conpty.dll has no ConptyReleasePseudoConsole"))
+            })?;
+        (
+            mem::transmute::<unsafe extern "system" fn() -> isize, PackFn>(pack),
+            mem::transmute::<unsafe extern "system" fn() -> isize, ReleaseFn>(release),
+        )
     };
     let mut pty_handle: HPCON = 0;
     let result = unsafe { pack(server, reference, signal, &mut pty_handle) };
     if result != S_OK {
-        return Err(Error::other(format!("ConptyPackPseudoConsole failed: {result:#x}")));
+        return Err(close_all(Error::other(format!(
+            "ConptyPackPseudoConsole failed: {result:#x}"
+        ))));
     }
+    // The pseudoconsole owns the three from here.
     let conpty = Conpty { handle: pty_handle, api };
+    let mut watched: HANDLE = ptr::null_mut();
+    let copied = unsafe {
+        let process = GetCurrentProcess();
+        DuplicateHandle(process, server, process, &mut watched, 0, 0, DUPLICATE_SAME_ACCESS)
+    };
+    if copied == 0 {
+        return Err(Error::last_os_error());
+    }
+    let child_watcher =
+        ChildExitWatcher::owning(unsafe { OwnedHandle::from_raw_handle(watched as _) })?;
+    let result = unsafe { release(conpty.handle) };
+    if result != S_OK {
+        return Err(Error::other(format!("ConptyReleasePseudoConsole failed: {result:#x}")));
+    }
     let (conout, conout_pty_handle) = miow::pipe::anonymous(0)?;
     let (conin_pty_handle, conin) = miow::pipe::anonymous(0)?;
-    let child_watcher = ChildExitWatcher::new(client)?;
     let conin = UnblockedWriter::new(conin, PIPE_CAPACITY);
     let conout = UnblockedReader::new(conout, PIPE_CAPACITY);
     Ok((
