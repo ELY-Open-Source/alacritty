@@ -98,9 +98,18 @@ where
             match msg {
                 Msg::Input(input) => state.write_list.push_back(input),
                 Msg::Resize(window_size) => {
-                    // What the program wrote for the old size is parsed at it first.
-                    if let Err(err) = self.pty_read(state, buf, pipe.as_deref_mut()) {
-                        error!("Error reading from PTY before a resize: {err}");
+                    // What the program wrote for the old size is parsed at it first, up to a
+                    // buffer's worth, more than a pty holds, so endless output can't hold it off.
+                    let mut drained = 0;
+                    while drained < READ_BUFFER_SIZE {
+                        match self.pty_read(state, buf, pipe.as_deref_mut()) {
+                            Ok(0) => break,
+                            Ok(read) => drained += read,
+                            Err(err) => {
+                                error!("Error reading from PTY before a resize: {err}");
+                                break;
+                            },
+                        }
                     }
                     self.pty.on_resize(window_size)
                 },
@@ -117,7 +126,7 @@ where
         state: &mut State,
         buf: &mut [u8],
         mut writer: Option<&mut X>,
-    ) -> io::Result<()>
+    ) -> io::Result<usize>
     where
         X: Write,
     {
@@ -178,7 +187,7 @@ where
             self.event_proxy.send_event(Event::Wakeup);
         }
 
-        Ok(())
+        Ok(processed)
     }
 
     #[inline]
