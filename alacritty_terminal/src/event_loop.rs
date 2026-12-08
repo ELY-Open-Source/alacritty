@@ -88,11 +88,22 @@ where
     /// Drain the channel.
     ///
     /// Returns `false` when a shutdown message was received.
-    fn drain_recv_channel(&mut self, state: &mut State) -> bool {
+    fn drain_recv_channel(
+        &mut self,
+        state: &mut State,
+        buf: &mut [u8],
+        mut pipe: Option<&mut File>,
+    ) -> bool {
         while let Some(msg) = self.rx.recv() {
             match msg {
                 Msg::Input(input) => state.write_list.push_back(input),
-                Msg::Resize(window_size) => self.pty.on_resize(window_size),
+                Msg::Resize(window_size) => {
+                    // What the program wrote for the old size is parsed at it first.
+                    if let Err(err) = self.pty_read(state, buf, pipe.as_deref_mut()) {
+                        error!("Error reading from PTY before a resize: {err}");
+                    }
+                    self.pty.on_resize(window_size)
+                },
                 Msg::Shutdown => return false,
             }
         }
@@ -249,7 +260,7 @@ where
                 }
 
                 // Handle channel events, if there are any.
-                if !self.drain_recv_channel(&mut state) {
+                if !self.drain_recv_channel(&mut state, &mut buf, pipe.as_mut()) {
                     break;
                 }
 
