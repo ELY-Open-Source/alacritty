@@ -43,11 +43,14 @@ type CreatePseudoConsoleFn =
     unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> HRESULT;
 type ResizePseudoConsoleFn = unsafe extern "system" fn(HPCON, COORD) -> HRESULT;
 type ClosePseudoConsoleFn = unsafe extern "system" fn(HPCON);
+type ClearPseudoConsoleFn = unsafe extern "system" fn(HPCON, i32) -> HRESULT;
 
 struct ConptyApi {
     create: CreatePseudoConsoleFn,
     resize: ResizePseudoConsoleFn,
     close: ClosePseudoConsoleFn,
+    /// Only conpty.dll clears its buffer.
+    clear: Option<ClearPseudoConsoleFn>,
 }
 
 impl ConptyApi {
@@ -64,6 +67,7 @@ impl ConptyApi {
                     create: CreatePseudoConsole,
                     resize: ResizePseudoConsole,
                     close: ClosePseudoConsole,
+                    clear: None,
                 }
             },
         }
@@ -80,11 +84,14 @@ impl ConptyApi {
             let create_fn = GetProcAddress(hmodule, s!("CreatePseudoConsole"))?;
             let resize_fn = GetProcAddress(hmodule, s!("ResizePseudoConsole"))?;
             let close_fn = GetProcAddress(hmodule, s!("ClosePseudoConsole"))?;
+            let clear_fn = GetProcAddress(hmodule, s!("ConptyClearPseudoConsole"));
 
             Some(Self {
                 create: mem::transmute::<LoadedFn, CreatePseudoConsoleFn>(create_fn),
                 resize: mem::transmute::<LoadedFn, ResizePseudoConsoleFn>(resize_fn),
                 close: mem::transmute::<LoadedFn, ClosePseudoConsoleFn>(close_fn),
+                clear: clear_fn
+                    .map(|clear| mem::transmute::<LoadedFn, ClearPseudoConsoleFn>(clear)),
             })
         }
     }
@@ -363,6 +370,19 @@ pub fn handoff(server: HANDLE, reference: HANDLE, signal: HANDLE) -> Result<(Pty
         conin_pty_handle.into_raw_handle() as HANDLE,
         conout_pty_handle.into_raw_handle() as HANDLE,
     ))
+}
+
+impl Conpty {
+    /// Clears ConPTY's screen and history, keeping the cursor's row at the top.
+    pub fn clear(&self) -> Result<()> {
+        let clear =
+            self.api.clear.ok_or_else(|| Error::other("this conpty cannot clear its buffer"))?;
+        let result = unsafe { clear(self.handle, 1) };
+        if result != S_OK {
+            return Err(Error::other(format!("ConptyClearPseudoConsole failed: {result:#x}")));
+        }
+        Ok(())
+    }
 }
 
 impl OnResize for Conpty {

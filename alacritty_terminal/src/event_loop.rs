@@ -37,6 +37,10 @@ pub enum Msg {
 
     /// Instruction to resize the PTY.
     Resize(WindowSize),
+
+    /// Instruction to clear ConPTY's own screen and history, keeping the cursor's row.
+    #[cfg(windows)]
+    Clear,
 }
 
 /// The main event loop.
@@ -93,6 +97,12 @@ where
             match msg {
                 Msg::Input(input) => state.write_list.push_back(input),
                 Msg::Resize(window_size) => self.pty.on_resize(window_size),
+                #[cfg(windows)]
+                Msg::Clear => {
+                    if let Err(err) = self.pty.clear() {
+                        error!("Unable to clear the pseudoconsole: {err}");
+                    }
+                },
                 Msg::Shutdown => return false,
             }
         }

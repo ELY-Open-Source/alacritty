@@ -119,6 +119,10 @@ impl EventedPty for Pty {
             Err(TryRecvError::Disconnected) => Some(ChildEvent::Exited(None)),
         }
     }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.backend.clear()
+    }
 }
 
 impl OnResize for Pty {

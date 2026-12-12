@@ -94,6 +94,10 @@ pub trait EventedPty: EventedReadWrite {
     ///
     /// Returns `Some(event)` on success, or `None` if there are no events to retrieve.
     fn next_child_event(&mut self) -> Option<ChildEvent>;
+
+    /// Clears the pseudoconsole's own screen and history, keeping the cursor's row.
+    #[cfg(windows)]
+    fn clear(&mut self) -> io::Result<()>;
 }
 
 /// Setup environment variables.
